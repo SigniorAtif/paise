@@ -56,6 +56,14 @@ import {
   getUserData,
   countTransactions,
   listTransactions,
+  appendMessage,
+  createChat,
+  deleteChat,
+  dropLastMessage,
+  getChat,
+  getConversationContext,
+  latestChat,
+  listChats,
   restoreInsight,
   saveSettings,
   seededNow,
@@ -645,6 +653,46 @@ app.delete("/api/dismissed/:insightId", requireSession, (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// Conversations
+//
+// The Ask sheet used to forget everything the moment it closed. These four
+// routes are what let it reopen where it left off, and what /api/ask reads to
+// answer a follow-up. Every one of them is scoped to the signed-in account in
+// db.js; a chat id on its own is never enough.
+// ---------------------------------------------------------------------------
+
+// Ids are UUIDs we minted. Anything else is rejected before it reaches a query
+// rather than being handed to SQLite to shrug at.
+const CHAT_ID = /^[0-9a-f-]{36}$/i;
+
+function readChatId(value) {
+  return typeof value === "string" && CHAT_ID.test(value) ? value : null;
+}
+
+app.get("/api/chats", requireSession, (req, res) => {
+  res.json({ chats: listChats(req.userId), latestId: latestChat(req.userId) });
+});
+
+app.post("/api/chats", requireSession, (req, res) => {
+  res.status(201).json({ chat: createChat(req.userId) });
+});
+
+app.get("/api/chats/:chatId", requireSession, (req, res) => {
+  const chatId = readChatId(req.params.chatId);
+  const chat = chatId ? getChat(req.userId, chatId) : null;
+  // Not found and not yours are deliberately the same answer.
+  if (!chat) return res.status(404).json({ error: "No such conversation." });
+  res.json({ chat });
+});
+
+app.delete("/api/chats/:chatId", requireSession, (req, res) => {
+  const chatId = readChatId(req.params.chatId);
+  if (!chatId) return res.status(404).json({ error: "No such conversation." });
+  deleteChat(req.userId, chatId);
+  res.json({ chats: listChats(req.userId) });
+});
+
+// ---------------------------------------------------------------------------
 // Ask Paise
 //
 // The single egress point in the system, and it egresses to loopback. The
@@ -652,11 +700,24 @@ app.delete("/api/dismissed/:insightId", requireSession, (req, res) => {
 // and the question is length-capped before it is embedded in the prompt.
 // ---------------------------------------------------------------------------
 
-function ollamaBody(snapshot, question, stream, tone) {
+// Prior turns, oldest first, above the snapshot. Kept short and stripped of
+// their chart blocks (db.js) — the model needs to remember what it said, not
+// which bars it drew.
+function conversationBlock(history) {
+  if (!history.length) return "";
+  const lines = history.map((m) => `${m.role === "user" ? "User" : "Paise"}: ${m.text}`);
+  return `Earlier in this conversation (oldest first). Use it to resolve what "it", "that" and "them" refer to — but the figures still come only from the snapshot below:\n${lines.join(
+    "\n"
+  )}\n\n`;
+}
+
+function ollamaBody(snapshot, question, stream, tone, history = []) {
   return JSON.stringify({
     model: OLLAMA_MODEL,
     system: `${SYSTEM_PROMPT}\n\n${TONE_NOTE[tone] || TONE_NOTE.Direct}`,
-    prompt: `User's financial snapshot:\n${JSON.stringify(snapshot)}\n\nQuestion: ${question}`,
+    prompt: `${conversationBlock(history)}User's financial snapshot:\n${JSON.stringify(
+      snapshot
+    )}\n\nQuestion: ${question}`,
     stream,
     // qwen3 and other hybrid-reasoning models spend their entire budget in
     // `thinking` and return an empty `response` unless this is off.
@@ -687,7 +748,28 @@ app.post("/api/ask", requireSession, askLimiter, async (req, res, next) => {
   const snapshot = getModelSnapshot(req.userId);
   if (!snapshot) return res.status(404).json({ error: "No data for this account." });
 
+  // A question always lands in a conversation. The client normally names one;
+  // when it does not — a first question, or a chat that has since been deleted
+  // — one is opened here rather than the turn being dropped on the floor.
+  const asked = readChatId(req.body?.chatId);
+  const owned = asked && getChat(req.userId, asked) ? asked : null;
+  const chatId = owned || createChat(req.userId).id;
+
+  // Read the history before the new question is stored, so the question does
+  // not appear in its own context.
+  const history = getConversationContext(req.userId, chatId);
+  appendMessage(req.userId, chatId, "user", question);
+
+  // A question with no answer under it is worse than no question at all, so
+  // an attempt that produces nothing takes its own turn back out of the
+  // conversation. A partial answer the reader saw is never rolled back.
+  const rollback = () => dropLastMessage(req.userId, chatId, "user");
+
   const wantsStream = (req.get("accept") || "").includes("text/event-stream");
+  // Hoisted: the abort path needs to see what had already streamed. A reader
+  // who closed the sheet mid-answer still read the part that arrived, and a
+  // stored question with no answer under it is worse than a short one.
+  let streamed = "";
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), OLLAMA_TIMEOUT_MS);
   // A closed tab should stop the generation, not leave the runner busy.
@@ -699,12 +781,19 @@ app.post("/api/ask", requireSession, askLimiter, async (req, res, next) => {
       upstream = await fetch(OLLAMA_URL, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: ollamaBody(snapshot, question, wantsStream, getSettings(req.userId).tone),
+        body: ollamaBody(
+          snapshot,
+          question,
+          wantsStream,
+          getSettings(req.userId).tone,
+          history
+        ),
         signal: controller.signal,
       });
     } catch (err) {
       // Ollama not running is the single likeliest cause, and it is worth
       // saying out loud in the server log rather than as a generic 500.
+      rollback();
       if (err.name === "AbortError") {
         console.error(`[paise] Ollama timed out after ${OLLAMA_TIMEOUT_MS}ms`);
         return res.status(504).json({ error: "The assistant took too long to answer." });
@@ -717,13 +806,17 @@ app.post("/api/ask", requireSession, askLimiter, async (req, res, next) => {
       // Log details server-side only; never forward upstream error bodies
       // (which can contain request echoes) straight to the client.
       console.error("[paise] Ollama error", upstream.status, await upstream.text());
+      rollback();
       return res.status(502).json({ error: "The assistant is temporarily unavailable." });
     }
 
     if (!wantsStream) {
       const data = await upstream.json();
       const answer = (data.response || "").trim();
+      if (answer) appendMessage(req.userId, chatId, "paise", answer);
+      else rollback();
       return res.json({
+        chatId,
         answer: answer || "I couldn't come up with an answer to that.",
         stub: false,
       });
@@ -746,10 +839,13 @@ app.post("/api/ask", requireSession, askLimiter, async (req, res, next) => {
       res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
     };
 
+    // First frame names the conversation, so a client that did not have one
+    // can adopt it before a single token arrives.
+    send("chat", { chatId });
+
     const reader = upstream.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
-    let full = "";
 
     // Ollama emits one JSON object per line. A chunk boundary can land inside
     // a line, so the tail is carried over rather than parsed.
@@ -768,17 +864,26 @@ app.post("/api/ask", requireSession, askLimiter, async (req, res, next) => {
           continue;
         }
         if (chunk.response) {
-          full += chunk.response;
+          streamed += chunk.response;
           send("token", { text: chunk.response });
         }
-        if (chunk.done) send("done", { answer: full.trim() });
+        if (chunk.done) send("done", { answer: streamed.trim(), chatId });
       }
     }
 
-    if (!full.trim()) send("done", { answer: "I couldn't come up with an answer to that." });
+    if (streamed.trim()) {
+      appendMessage(req.userId, chatId, "paise", streamed.trim());
+    } else {
+      rollback();
+      send("done", { answer: "I couldn't come up with an answer to that.", chatId });
+    }
     return res.end();
   } catch (err) {
     if (err.name === "AbortError") {
+      // Whatever reached the reader before they closed the sheet is kept; an
+      // abort with nothing to show for it takes the question back out.
+      if (streamed.trim()) appendMessage(req.userId, chatId, "paise", streamed.trim());
+      else rollback();
       if (res.headersSent) return res.end();
       return res.status(504).json({ error: "The assistant took too long to answer." });
     }
