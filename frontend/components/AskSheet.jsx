@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import * as api from "@/lib/api";
 import { askStream } from "@/lib/api";
 import { ASK_SEED } from "@/data/mock";
 import { splitAnswer } from "@/lib/chartSpec";
@@ -19,12 +20,60 @@ const EXIT_MS = 220;
 // The seeded thread arrives as a short cascade rather than all at once.
 const SEED_STEP = 45;
 
+// Which conversation to reopen on. The messages themselves are the account's
+// and live on the server; this is only the bookmark, and it is per-device on
+// purpose — the chat you were reading on a laptop is not necessarily the one
+// you want when you pick up your phone.
+const ACTIVE_CHAT_KEY = "paise.chat.active";
+
+function readActiveChat() {
+  if (typeof window === "undefined") return null;
+  try {
+    return localStorage.getItem(ACTIVE_CHAT_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeActiveChat(id) {
+  try {
+    if (id) localStorage.setItem(ACTIVE_CHAT_KEY, id);
+    else localStorage.removeItem(ACTIVE_CHAT_KEY);
+  } catch {
+    // Private mode, or storage disabled. The conversation still loads; it just
+    // reopens on the most recent one instead of the one you last read.
+  }
+}
+
+// "2026-08-29T…" → "just now" / "14m" / "3h" / "26 Aug"
+function whenLabel(iso) {
+  const then = new Date(iso).getTime();
+  if (Number.isNaN(then)) return "";
+  const mins = Math.round((Date.now() - then) / 60000);
+  if (mins < 1) return "just now";
+  if (mins < 60) return `${mins}m`;
+  if (mins < 24 * 60) return `${Math.round(mins / 60)}h`;
+  return new Date(iso).toLocaleDateString("en-IN", { day: "numeric", month: "short" });
+}
+
 export default function AskSheet() {
   const { closeAsk, userData } = usePaise();
   // The category palette, so a chart the assistant asks for paints "Food &
   // delivery" the colour it is on every other screen.
   const categories = userData?.categories;
-  const [thread, setThread] = useState(ASK_SEED);
+  // Live turns only. The design's seeded exchange is rendered above them while
+  // the conversation is still empty (`showSeed`), rather than being copied into
+  // this array — it is not the account's writing and never gets stored.
+  const [thread, setThread] = useState([]);
+  const [chatId, setChatId] = useState(null);
+  const [chats, setChats] = useState([]);
+  // The design's seeded exchange is a first-run demo — it shows once, to an
+  // account that has never asked anything, and never again. Pinned rather than
+  // derived from `thread.length` so it does not vanish mid-answer the moment
+  // the first real turn lands.
+  const [showSeed, setShowSeed] = useState(false);
+  const [restoring, setRestoring] = useState(true);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [draft, setDraft] = useState("");
   const [pending, setPending] = useState(false);
   const [entering, setEntering] = useState(true);
@@ -61,6 +110,117 @@ export default function AskSheet() {
     },
     []
   );
+
+  // Open on the conversation this device was last reading, falling back to the
+  // account's most recent one. A chat that was deleted elsewhere, or a request
+  // that fails, both land on a fresh thread rather than an error — the sheet's
+  // job is to answer a question, not to report on its own bookkeeping.
+  useEffect(() => {
+    let cancelled = false;
+
+    (async () => {
+      try {
+        const { chats: list, latestId } = await api.listChats();
+        if (cancelled) return;
+        setChats(list);
+
+        const bookmarked = readActiveChat();
+        const wanted = list.some((c) => c.id === bookmarked) ? bookmarked : latestId;
+        if (!wanted) {
+          // Nothing has ever been asked on this account. This is the one time
+          // the seeded exchange is the right thing to show.
+          setShowSeed(true);
+          return;
+        }
+
+        const { chat } = await api.getChat(wanted);
+        if (cancelled) return;
+        adoptChat(chat, list);
+      } catch {
+        if (!cancelled) writeActiveChat(null);
+      } finally {
+        if (!cancelled) setRestoring(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+    // Once, when the sheet opens.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Stored turns carry no ids, so they get one here — the thread is keyed by
+  // id and React needs those stable across the streamed rows that follow.
+  // True only for an account that has never asked anything, opening a
+  // conversation that is still empty. `list` is passed in during the initial
+  // restore, where `chats` state has not landed yet.
+  function firstRun(chat, list = chats) {
+    return chat.messages.length === 0 && !list.some((c) => c.messageCount > 0);
+  }
+
+  function adoptChat(chat, list) {
+    setChatId(chat.id);
+    writeActiveChat(chat.id);
+    setThread(
+      chat.messages.map((m, i) => ({ id: `${chat.id}-${i}`, role: m.role, text: m.text }))
+    );
+    setShowSeed(firstRun(chat, list));
+    setHistoryOpen(false);
+  }
+
+  async function startNewChat() {
+    askAbort.current?.abort();
+    setHistoryOpen(false);
+    setThread([]);
+    // A new chat is empty, not a demo — unless nothing has ever been asked on
+    // this account, in which case the seeded exchange is still the first run.
+    setShowSeed(!chats.some((c) => c.messageCount > 0));
+    setPending(false);
+    // The id is claimed eagerly so the first question of the new chat cannot
+    // race its way into the old one.
+    try {
+      const { chat } = await api.createChat();
+      setChatId(chat.id);
+      writeActiveChat(chat.id);
+      setChats((list) => [chat, ...list]);
+    } catch {
+      // No id means the next question opens a conversation server-side and
+      // tells us which — which is the same outcome, one round trip later.
+      setChatId(null);
+      writeActiveChat(null);
+    }
+    inputRef.current?.focus();
+  }
+
+  async function openChat(id) {
+    if (id === chatId) {
+      setHistoryOpen(false);
+      return;
+    }
+    askAbort.current?.abort();
+    try {
+      const { chat } = await api.getChat(id);
+      adoptChat(chat);
+    } catch {
+      setHistoryOpen(false);
+    }
+  }
+
+  async function removeChat(id) {
+    try {
+      const { chats: list } = await api.deleteChat(id);
+      setChats(list);
+      if (id === chatId) {
+        setChatId(null);
+        writeActiveChat(null);
+        setThread([]);
+        setShowSeed(!list.some((c) => c.messageCount > 0));
+      }
+    } catch {
+      // Leave the row where it is rather than pretending it went.
+    }
+  }
 
   useEffect(() => {
     const mq = window.matchMedia("(max-width: 899px)");
@@ -161,8 +321,23 @@ export default function AskSheet() {
       setPending(false);
     };
 
+    // A first question in a brand-new conversation carries no id; the server
+    // opens one and names it back in the stream's first frame.
+    const adoptId = (serverChatId) => {
+      setChatId((current) => {
+        if (current === serverChatId) return current;
+        writeActiveChat(serverChatId);
+        return serverChatId;
+      });
+    };
+
     try {
-      const answer = await askStream(text, { onToken: appendToken, signal: controller.signal });
+      const answer = await askStream(text, {
+        chatId,
+        onToken: appendToken,
+        onChat: adoptId,
+        signal: controller.signal,
+      });
       const finished = { id, role: "paise", text: answer || full };
       setThread((t) => {
         const at = t.findIndex((m) => m.id === id);
@@ -180,6 +355,12 @@ export default function AskSheet() {
     } finally {
       askAbort.current = null;
       setPending(false);
+      // The list carries the title, which the server derives from the first
+      // question — so it is only right after the turn has been stored.
+      api
+        .listChats()
+        .then(({ chats: list }) => setChats(list))
+        .catch(() => {});
     }
   }
 
@@ -240,18 +421,59 @@ export default function AskSheet() {
             <span className="card__dot" />
             <span className="eyebrow eyebrow--dark">Ask Paise</span>
             <span className="spacer" />
+            <button
+              type="button"
+              className={`sheet__icon${historyOpen ? " is-on" : ""}`}
+              aria-label={historyOpen ? "Hide past conversations" : "Past conversations"}
+              aria-expanded={historyOpen}
+              onClick={() => setHistoryOpen((open) => !open)}
+            >
+              <HistoryMark />
+            </button>
+            <button
+              type="button"
+              className="sheet__icon"
+              aria-label="New chat"
+              onClick={startNewChat}
+            >
+              <PlusMark />
+            </button>
             <button type="button" className="sheet__close" aria-label="Close" onClick={dismiss}>
               ×
             </button>
           </div>
         </div>
 
+        {historyOpen ? (
+          <ChatHistory
+            chats={chats}
+            activeId={chatId}
+            restoring={restoring}
+            onOpen={openChat}
+            onDelete={removeChat}
+            onNew={startNewChat}
+            onClose={() => setHistoryOpen(false)}
+          />
+        ) : (
         <div className="sheet__thread" ref={threadRef} {...threadProps}>
-          {thread.map((item, i) => (
+          {!restoring && !showSeed && thread.length === 0 && (
+            <EmptyThread onPick={send} />
+          )}
+          {showSeed &&
+            ASK_SEED.map((item, i) => (
+              <Message
+                key={`seed-${i}`}
+                item={item}
+                delay={90 + i * SEED_STEP}
+                categories={categories}
+                onSuggestion={send}
+              />
+            ))}
+          {thread.map((item) => (
             <Message
-              key={item.id ?? `seed-${i}`}
+              key={item.id}
               item={item}
-              delay={i < ASK_SEED.length ? 90 + i * SEED_STEP : 0}
+              delay={0}
               categories={categories}
               onSuggestion={send}
             />
@@ -267,9 +489,11 @@ export default function AskSheet() {
             </div>
           )}
         </div>
+        )}
 
         <form
           className="sheet__composer"
+          hidden={historyOpen}
           onSubmit={(e) => {
             e.preventDefault();
             send(draft);
@@ -295,6 +519,120 @@ export default function AskSheet() {
         </form>
       </section>
     </>
+  );
+}
+
+// What a new conversation opens on once the first-run exchange has had its
+// turn. Openers rather than a blank panel — the hardest question to ask an
+// assistant is the first one, and these are all answerable from the snapshot.
+const OPENERS = [
+  "Where is my money going?",
+  "What can I cut this month?",
+  "Am I on track with my budget?",
+];
+
+function EmptyThread({ onPick }) {
+  return (
+    <div className="ask-empty">
+      <p className="ask-empty__lead">
+        Ask anything about your money. Paise reads your accounts, not the internet.
+      </p>
+      <div className="ask-empty__openers">
+        {OPENERS.map((text) => (
+          <button key={text} type="button" className="pill-soft" onClick={() => onPick(text)}>
+            {text}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// Two hairline marks rather than an icon font: the header is 30px of circle
+// and anything heavier reads as a toolbar.
+function HistoryMark() {
+  return (
+    <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+      <g stroke="currentColor" strokeWidth="1.4" strokeLinecap="round">
+        <line x1="3" y1="4.5" x2="13" y2="4.5" />
+        <line x1="3" y1="8" x2="13" y2="8" />
+        <line x1="3" y1="11.5" x2="9" y2="11.5" />
+      </g>
+    </svg>
+  );
+}
+
+function PlusMark() {
+  return (
+    <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+      <g stroke="currentColor" strokeWidth="1.4" strokeLinecap="round">
+        <line x1="8" y1="3" x2="8" y2="13" />
+        <line x1="3" y1="8" x2="13" y2="8" />
+      </g>
+    </svg>
+  );
+}
+
+// Past conversations, newest first. It covers the thread rather than sitting
+// beside it — on a phone the sheet has no room for a second column, and the
+// list is a detour you take and come back from, not a place you stay.
+function ChatHistory({ chats, activeId, restoring, onOpen, onDelete, onNew, onClose }) {
+  const real = chats.filter((c) => c.messageCount > 0);
+
+  return (
+    <div className="chat-history">
+      <div className="chat-history__head">
+        <span className="eyebrow">past conversations</span>
+        <span className="spacer" />
+        <button type="button" className="pill-soft pill-soft--sm" onClick={onClose}>
+          Done
+        </button>
+      </div>
+
+      <div className="chat-history__list">
+        {restoring && <p className="chat-history__empty">Loading…</p>}
+
+        {!restoring && real.length === 0 && (
+          <p className="chat-history__empty">
+            Nothing here yet. Ask a question and it will be waiting the next time you open
+            this.
+          </p>
+        )}
+
+        {real.map((chat) => (
+          <div
+            key={chat.id}
+            className={`chat-history__row${chat.id === activeId ? " is-active" : ""}`}
+          >
+            <button
+              type="button"
+              className="chat-history__open"
+              onClick={() => onOpen(chat.id)}
+            >
+              <span className="chat-history__title">{chat.title || "New conversation"}</span>
+              <span className="chat-history__meta">
+                {whenLabel(chat.updatedAt)} · {chat.messageCount} message
+                {chat.messageCount === 1 ? "" : "s"}
+              </span>
+            </button>
+            <button
+              type="button"
+              className="chat-history__delete"
+              aria-label={`Delete "${chat.title || "New conversation"}"`}
+              onClick={() => onDelete(chat.id)}
+            >
+              ×
+            </button>
+          </div>
+        ))}
+      </div>
+
+      <div className="chat-history__foot">
+        <button type="button" className="pill-soft" onClick={onNew}>
+          New chat
+        </button>
+      </div>
+    </div>
   );
 }
 

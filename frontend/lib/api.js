@@ -154,11 +154,35 @@ export function restoreInsight(insightId) {
 }
 
 // ---------------------------------------------------------------------------
+// Conversations
+//
+// The Ask sheet's thread lives on the account, not on the device — the same
+// reason "Hide balances" and "Not now" moved to the server. Open the app on a
+// phone and the conversation you had on a laptop is there.
+// ---------------------------------------------------------------------------
+
+export function listChats() {
+  return request("/api/chats");
+}
+
+export function createChat() {
+  return request("/api/chats", { method: "POST", body: {} });
+}
+
+export function getChat(chatId) {
+  return request(`/api/chats/${encodeURIComponent(chatId)}`);
+}
+
+export function deleteChat(chatId) {
+  return request(`/api/chats/${encodeURIComponent(chatId)}`, { method: "DELETE" });
+}
+
+// ---------------------------------------------------------------------------
 // Ask Paise
 // ---------------------------------------------------------------------------
 
-export function ask(question) {
-  return request("/api/ask", { method: "POST", body: { question } });
+export function ask(question, chatId) {
+  return request("/api/ask", { method: "POST", body: { question, chatId } });
 }
 
 // Streaming variant. An 8B model on CPU takes tens of seconds to finish a
@@ -168,11 +192,15 @@ export function ask(question) {
 // `onToken` is called with each fragment; the promise resolves with the whole
 // answer. Pass an AbortSignal to stop generation when the sheet closes — the
 // server aborts its own upstream request when the connection drops.
-export async function askStream(question, { onToken, signal } = {}) {
+//
+// `chatId` names the conversation the question belongs to. Leave it out and
+// the server opens one, then names it back through `onChat` before the first
+// token — so a first question does not have to round-trip for an id first.
+export async function askStream(question, { chatId, onToken, onChat, signal } = {}) {
   const res = await fetch(`${apiBase()}/api/ask`, {
     method: "POST",
     headers: headers({ "content-type": "application/json", Accept: "text/event-stream" }),
-    body: JSON.stringify({ question }),
+    body: JSON.stringify({ question, chatId }),
     signal,
   });
   if (!res.ok) throw await fail(res);
@@ -181,6 +209,7 @@ export async function askStream(question, { onToken, signal } = {}) {
   // JSON) still returns a usable answer — take it rather than failing.
   if (!res.headers.get("content-type")?.includes("text/event-stream")) {
     const body = await res.json();
+    if (body.chatId) onChat?.(body.chatId);
     const answer = body.answer || "";
     if (answer) onToken?.(answer);
     return answer;
@@ -217,10 +246,13 @@ export async function askStream(question, { onToken, signal } = {}) {
         continue;
       }
 
-      if (event === "token" && payload.text) {
+      if (event === "chat" && payload.chatId) {
+        onChat?.(payload.chatId);
+      } else if (event === "token" && payload.text) {
         answer += payload.text;
         onToken?.(payload.text);
       } else if (event === "done") {
+        if (payload.chatId) onChat?.(payload.chatId);
         answer = payload.answer ?? answer;
       }
     }

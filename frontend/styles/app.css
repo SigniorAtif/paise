@@ -1219,6 +1219,174 @@ button { font-family: var(--sans); }
 }
 .sheet__close:hover { background: var(--surface-raised); }
 
+/* History and new-chat sit left of the close button, same circle, lighter
+   weight — they are tools, not the way out. */
+.sheet__icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 1px solid transparent;
+  background: none;
+  color: var(--muted-2);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  cursor: pointer;
+  transition:
+    background 0.15s ease,
+    color 0.15s ease,
+    border-color 0.15s ease;
+}
+.sheet__icon:hover {
+  background: var(--surface-raised);
+  color: var(--ink-2);
+}
+.sheet__icon.is-on {
+  background: var(--green-tint);
+  border-color: var(--green-border);
+  color: var(--green);
+}
+
+/* A new conversation, once the first-run exchange has had its turn. */
+.ask-empty {
+  margin: auto 0;
+  padding: 8px 2px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  animation: msg-in 0.34s var(--ease-out-quart) 60ms both;
+}
+
+.ask-empty__lead {
+  margin: 0;
+  font: 400 14px/1.55 var(--sans);
+  color: var(--muted);
+  max-width: 30ch;
+}
+
+.ask-empty__openers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* ───────────────────────  past conversations  ─────────────────────────
+   Covers the thread rather than sitting beside it: on a phone the sheet has
+   no room for a second column, and this is a detour you take and come back
+   from, not a place you stay. */
+.chat-history {
+  /* Takes the thread's place in the sheet's column rather than covering it,
+     so the header — and the toggle you came in through — stays put. */
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  animation: history-in 0.2s var(--ease-out-quart) both;
+}
+
+@keyframes history-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+.chat-history__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 16px 22px 12px;
+}
+
+.chat-history__list {
+  flex: 1;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 6px 14px;
+}
+
+.chat-history__empty {
+  margin: 0;
+  padding: 22px 8px;
+  font: 400 13px/1.55 var(--sans);
+  color: var(--muted-2);
+}
+
+.chat-history__row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 14px;
+  transition: background 0.15s ease;
+}
+.chat-history__row:hover { background: var(--surface-raised); }
+.chat-history__row.is-active { background: var(--green-surface); }
+
+.chat-history__open {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  align-items: flex-start;
+  text-align: left;
+  border: 0;
+  background: none;
+  padding: 12px 8px 12px 12px;
+  cursor: pointer;
+  border-radius: 14px;
+}
+
+.chat-history__title {
+  font: 400 13.5px/1.35 var(--sans);
+  color: var(--ink-soft);
+  /* One line: a question is a title here, and a wrapped title turns the list
+     into paragraphs. */
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-history__meta {
+  font: 500 10px/1 var(--mono);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted-2);
+}
+
+.chat-history__delete {
+  width: 28px;
+  height: 28px;
+  margin-right: 8px;
+  flex: none;
+  border-radius: 50%;
+  border: 0;
+  background: none;
+  color: var(--chevron);
+  font: 400 15px/1 var(--sans);
+  cursor: pointer;
+  opacity: 0;
+  transition:
+    opacity 0.15s ease,
+    background 0.15s ease,
+    color 0.15s ease;
+}
+/* Revealed on hover, but always reachable by keyboard — an action you cannot
+   tab to is an action some people do not have. */
+.chat-history__row:hover .chat-history__delete,
+.chat-history__delete:focus-visible { opacity: 1; }
+.chat-history__delete:hover {
+  background: var(--surface);
+  color: var(--rust);
+}
+
+.chat-history__foot {
+  padding: 12px 22px calc(18px + env(safe-area-inset-bottom, 0px));
+  border-top: 1px solid var(--line-nav);
+}
+
 .sheet__thread {
   flex: 1;
   overflow-y: auto;
@@ -1811,6 +1979,10 @@ button { font-family: var(--sans); }
 @media (prefers-reduced-motion: reduce) {
   .chart__drawing-label { animation: none; opacity: 0.7; }
 }
+
+/* `display: flex` beats the user-agent's [hidden] rule, so the attribute has
+   to be honoured explicitly or the composer stays on screen. */
+.sheet__composer[hidden] { display: none; }
 
 .sheet__composer {
   display: flex;
