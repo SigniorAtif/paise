@@ -51,6 +51,7 @@ above 900px the same screens lay out for a desktop window. Not two products.
 | 📈 | **Invest** | Portfolio, holdings, active SIPs, goals, idle-cash forecast |
 | 🔐 | **Real sign-in** | Phone + one-time code — hashed, expiring, single-use, attempt-capped |
 | 💬 | **Ask Paise** | Bottom sheet over any screen — local LLM answers, streamed, grounded in your figures only |
+| 🧵 | **Conversations that keep** | The thread lives on the account — reopen where you left off, browse past chats, start a new one. Follow-ups resolve against what was already said |
 | 📊 | **Answers that draw** | The model appends a `paise-chart` spec; the client renders it with eight in-house presets — bar, line, donut, stacked, breakdown, compare, progress, stat |
 | 🎚️ | **Assistant tone** | `Direct` or `Warm` — refetches and rewrites every insight card |
 | 🙈 | **Hide balances** | One switch, enforced on the server — the hidden figures never reach the browser |
@@ -174,7 +175,9 @@ Everything under `/api` except the two `auth` entry points requires
 | `GET` | `/api/spending-trend` | 🔐 | `?category=<slug>\|all&months=1-24` |
 | `GET` `PATCH` | `/api/settings` | 🔐 | `{ privacyMode, tone }` — the account's, not the device's |
 | `GET` `POST` `DELETE` | `/api/dismissed` | 🔐 | Cards closed with "Not now", per account |
-| `POST` | `/api/ask` | 🔐 | `{ question }` → `{ answer }`, or SSE with `Accept: text/event-stream` |
+| `GET` `POST` | `/api/chats` | 🔐 | List conversations, or open one |
+| `GET` `DELETE` | `/api/chats/:id` | 🔐 | One conversation and its turns, or remove it |
+| `POST` | `/api/ask` | 🔐 | `{ question, chatId? }` → `{ chatId, answer }`, or SSE with `Accept: text/event-stream` |
 
 Category slugs: `food-delivery`, `rent`, `travel-cabs`, `subscriptions`, `shopping`
 (plus `all` on `/api/spending-trend`).

@@ -77,7 +77,11 @@ Everything under `/api` except the two entry points requires
 | GET | `/api/dismissed` | 🔐 | Insight ids closed with "Not now" |
 | POST | `/api/dismissed` | 🔐 | `{ insightId }` |
 | DELETE | `/api/dismissed/:insightId` | 🔐 | Undo a dismissal |
-| POST | `/api/ask` | 🔐 | `{ question }` → `{ answer }`, or SSE. The answer may carry a fenced ```paise-chart``` block. 10/min |
+| GET | `/api/chats` | 🔐 | `{ chats, latestId }` — this account's conversations, newest first |
+| POST | `/api/chats` | 🔐 | Opens a conversation. Sweeps any earlier empty one |
+| GET | `/api/chats/:id` | 🔐 | One conversation and its turns. 404 if it is not this account's |
+| DELETE | `/api/chats/:id` | 🔐 | Removes it and its messages |
+| POST | `/api/ask` | 🔐 | `{ question, chatId? }` → `{ chatId, answer }`, or SSE. The answer may carry a fenced ```paise-chart``` block. 10/min |
 
 Category slugs (used by `/api/user-data`'s `categories`, `/api/transactions`
 and `/api/spending-trend`): `food-delivery`, `rent`, `travel-cabs`,

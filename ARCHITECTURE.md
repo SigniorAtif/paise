@@ -228,6 +228,60 @@ The pattern: for anything the model gets wrong by reasoning, hand it the
 conclusion. It costs a few hundred bytes of context and removes a class of
 error that no amount of prompt wording did.
 
+## Core workflow 2a — the conversation
+
+/api/ask was stateless. Every question arrived with the account's snapshot and
+nothing else, so "can I fix it?" had no idea what "it" was, and closing the
+sheet threw the thread away.
+
+Turns are now stored per account, in `chats` and `chat_messages`. Two things
+fall out of that: the sheet reopens where it left off, and a question can be a
+follow-up.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as AskSheet
+    participant E as Express
+    participant D as SQLite
+
+    Note over A: sheet opens
+    A->>E: GET /api/chats
+    E-->>A: chats + latestId
+    A->>E: GET /api/chats/:id  (bookmarked, else latest)
+    E-->>A: the turns, oldest first
+
+    Note over A: question typed
+    A->>E: POST /api/ask {question, chatId}
+    E->>D: read the last turns (charts stripped)
+    E->>D: append the question
+    E-->>A: event: chat {chatId}
+    E-->>A: event: token …
+    E->>D: append the answer
+```
+
+- **The seeded exchange is a first run, not a greeting.** It shows once, to an
+  account that has never asked anything. Every conversation after that opens on
+  an empty state with three openers.
+- **A chat id is never the only thing standing between two accounts.** Every
+  read and write is scoped by user id as well, `chat_messages.user_id` is
+  denormalised so it can be, and "not yours" and "does not exist" are the same
+  404.
+- **A question with no answer under it is rolled back.** The question is stored
+  before generation so an aborted stream still has something to attach its
+  partial answer to; if the model produces nothing at all — a timeout, an
+  unreachable runner — the turn is removed again.
+- **History is trimmed, not archived.** 40 conversations and 200 messages per
+  conversation, oldest first out, and an abandoned empty chat is swept the next
+  time one is opened.
+- **Charts are stripped from the context.** A stored answer carries its
+  ```paise-chart``` block, which is the densest thing in the thread and the
+  least useful as context — the model needs to remember what it said, not which
+  bars it drew.
+- **`chats` is not template data.** It is deliberately outside `DATA_TABLES`, so
+  a TEMPLATE_VERSION bump rebuilds the fixture without deleting anybody's
+  conversations.
+
 ## Core workflow 2b — answers that draw
 
 An answer can carry a chart. The model appends a fenced block; the client
@@ -390,6 +444,8 @@ erDiagram
     users ||--o{ accounts : "has"
     users ||--o{ subscriptions : "has"
     users ||--o{ spending_trends : "has"
+    users ||--o{ chats : "has"
+    chats ||--o{ chat_messages : "has"
     users ||--o{ holdings : "has"
     users ||--o{ sips : "has"
     users ||--o{ goals : "has"
@@ -579,10 +635,11 @@ frontend/
                     (the measure/settle/wipe pipeline above)
     skeletons/      eight per-shape silhouettes matched to real components
     AskSheet.jsx    dialog semantics (focus trap, Escape, focus restore), body
-                    scroll lock, seeded thread cascade, drag wiring on phone
-                    only, a streamed answer that aborts when the sheet closes,
-                    and AnswerBody — prose and charts interleaved as the
-                    tokens arrive
+                    scroll lock, drag wiring on phone only, a streamed answer
+                    that aborts when the sheet closes, AnswerBody — prose and
+                    charts interleaved as the tokens arrive — and the
+                    conversation: restore on open, new chat, the history
+                    panel, and the first-run seeded exchange
     PageMotion.jsx  lane-based route direction inference
     ChatChart.jsx   the eight chart presets an answer can ask for. Owns every
                     visual decision; the model only names a shape and points
