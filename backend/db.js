@@ -15,6 +15,7 @@
 // ever built by concatenating a request value.
 
 import { DatabaseSync } from "node:sqlite";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -266,6 +267,33 @@ CREATE TABLE IF NOT EXISTS screen_insights (
   sort     INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_screen_insights_user ON screen_insights(user_id, screen);
+
+-- Ask Paise conversations.
+--
+-- Deliberately NOT in DATA_TABLES below: these are the account's own writing,
+-- not a clone of the fixture, and a dataset version bump must not delete
+-- somebody's conversations along with their template rows.
+CREATE TABLE IF NOT EXISTS chats (
+  id         TEXT PRIMARY KEY,
+  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  title      TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chats_user ON chats(user_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  chat_id    TEXT    NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+  -- Denormalised so every read can be scoped by owner without a join. A chat
+  -- id is opaque, but it still never gets to be the only thing standing
+  -- between one account and another's messages.
+  user_id    INTEGER NOT NULL,
+  role       TEXT    NOT NULL,
+  text       TEXT    NOT NULL,
+  created_at TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_messages ON chat_messages(chat_id, id);
 
 CREATE TABLE IF NOT EXISTS meta (
   key   TEXT PRIMARY KEY,
@@ -1097,6 +1125,221 @@ export function getModelSnapshot(userId) {
       })),
     },
   };
+}
+
+// ---------------------------------------------------------------------------
+// Ask Paise conversations
+//
+// /api/ask used to be stateless: every question arrived with the account's
+// snapshot and nothing else, so "can I fix it?" had no idea what "it" was, and
+// closing the sheet threw the thread away. Turns are stored per account here,
+// which is what makes both a restored conversation and a follow-up question
+// possible.
+//
+// Every read and write is scoped by user id as well as chat id. A chat id is
+// opaque and unguessable, but that is not the thing being relied on.
+// ---------------------------------------------------------------------------
+
+// Bounds. A conversation is a cache, not an archive: past these the oldest are
+// dropped rather than kept forever in a file that only ever grows.
+const MAX_CHATS_PER_USER = 40;
+const MAX_MESSAGES_PER_CHAT = 200;
+const MAX_MESSAGE_CHARS = 8000;
+// What the title is cut from, when the first question is a long one.
+const TITLE_CHARS = 60;
+
+function chatTitle(text) {
+  const clean = text.replace(/\s+/g, " ").trim();
+  return clean.length > TITLE_CHARS ? `${clean.slice(0, TITLE_CHARS - 1)}…` : clean;
+}
+
+export function createChat(userId) {
+  const id = randomUUID();
+  const now = nowIso();
+  // Pressing "New chat" and then closing the sheet is a normal thing to do,
+  // and it should not leave a row behind. Any earlier empty chat is swept
+  // before this one is opened, so at most one can exist at a time.
+  db.prepare(
+    `DELETE FROM chats
+      WHERE user_id = ?
+        AND id NOT IN (SELECT DISTINCT chat_id FROM chat_messages WHERE user_id = ?)`
+  ).run(userId, userId);
+  db.prepare(
+    "INSERT INTO chats (id, user_id, title, created_at, updated_at) VALUES (?,?,?,?,?)"
+  ).run(id, userId, null, now, now);
+  pruneChats(userId);
+  return { id, title: null, createdAt: now, updatedAt: now, messageCount: 0 };
+}
+
+// Newest first. `messageCount` is what lets the client tell an untouched new
+// chat from one worth restoring.
+export function listChats(userId, limit = MAX_CHATS_PER_USER) {
+  return db
+    .prepare(
+      `SELECT c.id, c.title, c.created_at, c.updated_at,
+              (SELECT COUNT(*) FROM chat_messages m WHERE m.chat_id = c.id) AS message_count
+         FROM chats c
+        WHERE c.user_id = ?
+        ORDER BY c.updated_at DESC
+        LIMIT ?`
+    )
+    .all(userId, Math.min(Math.max(limit, 1), MAX_CHATS_PER_USER))
+    .map((r) => ({
+      id: r.id,
+      title: r.title,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+      messageCount: r.message_count,
+    }));
+}
+
+// Null rather than a throw when the chat is not this account's — the caller
+// turns that into a 404, which is also the right answer for "does not exist".
+export function getChat(userId, chatId) {
+  const row = db
+    .prepare("SELECT id, title, created_at, updated_at FROM chats WHERE id = ? AND user_id = ?")
+    .get(chatId, userId);
+  if (!row) return null;
+  return {
+    id: row.id,
+    title: row.title,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    messages: getChatMessages(userId, chatId),
+  };
+}
+
+export function getChatMessages(userId, chatId, limit = MAX_MESSAGES_PER_CHAT) {
+  return db
+    .prepare(
+      `SELECT role, text, created_at FROM chat_messages
+        WHERE chat_id = ? AND user_id = ?
+        ORDER BY id
+        LIMIT ?`
+    )
+    .all(chatId, userId, Math.min(Math.max(limit, 1), MAX_MESSAGES_PER_CHAT))
+    .map((m) => ({ role: m.role, text: m.text, at: m.created_at }));
+}
+
+export function latestChat(userId) {
+  const row = db
+    .prepare("SELECT id FROM chats WHERE user_id = ? ORDER BY updated_at DESC LIMIT 1")
+    .get(userId);
+  return row ? row.id : null;
+}
+
+// Appends and returns the chat's new state. Titles itself from the first
+// question, so the history list reads as questions rather than timestamps.
+export function appendMessage(userId, chatId, role, text) {
+  const owned = db.prepare("SELECT title FROM chats WHERE id = ? AND user_id = ?").get(chatId, userId);
+  if (!owned) return null;
+
+  const body = String(text).slice(0, MAX_MESSAGE_CHARS);
+  const now = nowIso();
+
+  db.exec("BEGIN");
+  try {
+    db.prepare(
+      "INSERT INTO chat_messages (chat_id, user_id, role, text, created_at) VALUES (?,?,?,?,?)"
+    ).run(chatId, userId, role === "user" ? "user" : "paise", body, now);
+
+    if (!owned.title && role === "user") {
+      db.prepare("UPDATE chats SET title = ?, updated_at = ? WHERE id = ? AND user_id = ?").run(
+        chatTitle(body),
+        now,
+        chatId,
+        userId
+      );
+    } else {
+      db.prepare("UPDATE chats SET updated_at = ? WHERE id = ? AND user_id = ?").run(
+        now,
+        chatId,
+        userId
+      );
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+
+  trimMessages(userId, chatId);
+  return true;
+}
+
+// Undo the last appended turn. Used when a question was stored and then the
+// model produced nothing at all — a timeout, an unreachable runner — so the
+// conversation does not keep a question with no answer under it forever.
+// A turn the reader actually saw part of is never rolled back.
+export function dropLastMessage(userId, chatId, role) {
+  const row = db
+    .prepare(
+      "SELECT id, role FROM chat_messages WHERE chat_id = ? AND user_id = ? ORDER BY id DESC LIMIT 1"
+    )
+    .get(chatId, userId);
+  if (!row || (role && row.role !== role)) return false;
+  db.prepare("DELETE FROM chat_messages WHERE id = ? AND user_id = ?").run(row.id, userId);
+  return true;
+}
+
+export function deleteChat(userId, chatId) {
+  // ON DELETE CASCADE takes the messages, but only if foreign keys are on —
+  // they are (PRAGMA at the top of this file), and the explicit delete below
+  // means this does not quietly leak rows if that ever changes.
+  db.prepare("DELETE FROM chat_messages WHERE chat_id = ? AND user_id = ?").run(chatId, userId);
+  return db.prepare("DELETE FROM chats WHERE id = ? AND user_id = ?").run(chatId, userId).changes > 0;
+}
+
+// The hard cap, applied after the empty-chat sweep in createChat: past
+// MAX_CHATS_PER_USER the least recently touched conversations go.
+function pruneChats(userId) {
+  db.prepare(
+    `DELETE FROM chats
+      WHERE user_id = ?
+        AND id NOT IN (
+          SELECT id FROM chats WHERE user_id = ? ORDER BY updated_at DESC LIMIT ?
+        )`
+  ).run(userId, userId, MAX_CHATS_PER_USER);
+}
+
+function trimMessages(userId, chatId) {
+  db.prepare(
+    `DELETE FROM chat_messages
+      WHERE chat_id = ? AND user_id = ?
+        AND id NOT IN (
+          SELECT id FROM chat_messages WHERE chat_id = ? AND user_id = ?
+          ORDER BY id DESC LIMIT ?
+        )`
+  ).run(chatId, userId, chatId, userId, MAX_MESSAGES_PER_CHAT);
+}
+
+// The conversation as the model should see it: the last few turns, oldest
+// first, with the chart blocks stripped out.
+//
+// A stored answer carries its ```paise-chart block, which is the single
+// densest thing in the thread and the least useful as context — the model
+// needs to remember what it said, not which bars it drew. Stripping it keeps
+// several turns inside the same budget one unstripped turn would eat.
+export function getConversationContext(userId, chatId, turns = 6) {
+  if (!chatId) return [];
+  return db
+    .prepare(
+      `SELECT role, text FROM chat_messages
+        WHERE chat_id = ? AND user_id = ?
+        ORDER BY id DESC
+        LIMIT ?`
+    )
+    .all(chatId, userId, Math.min(Math.max(turns, 0), 20))
+    .reverse()
+    .map((m) => ({
+      role: m.role,
+      text: m.text
+        .replace(/```[\s\S]*?```/g, "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 600),
+    }))
+    .filter((m) => m.text);
 }
 
 export function stats() {
